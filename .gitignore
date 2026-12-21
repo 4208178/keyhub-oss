@@ -1,0 +1,23 @@
+# Rust build artifacts
+target/
+**/*.rs.bk
+
+# Local runtime data & secrets — never commit
+vault.json
+.keyhub_password
+.keyhub_salt
+.keyhub_token_key
+approvals.json
+settings.json
+agents.json
+injections.json
+probe_history.json
+runtime/
+logs/
+
+# Built binaries (compile locally)
+*.exe
+
+# OS
+.DS_Store
+Thumbs.db
