@@ -522,7 +522,7 @@ impl AppState {
             ))
             .show(ctx, |ui| {
                 ui.add_space(20.0);
-                ui.heading("🔐 KeyHub v0.7.2");
+                ui.heading("🔐 KeyHub v0.7.3");
                 ui.label("API Key 管理器");
                 ui.add_space(20.0);
                 ui.add_sized(
@@ -582,7 +582,7 @@ impl AppState {
         // 顶部工具栏 (TopBottomPanel 才能锚定到窗口顶边)
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.heading("KeyHub v0.7.2");
+                ui.heading("KeyHub v0.7.3");
                 ui.separator();
                 // 高频主操作 (Fluent: 常操作第一眼可见)
                 if primary_button(ui, "➕ 添加密钥") {
@@ -1918,7 +1918,7 @@ pub fn run_gui() -> Result<(), String> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([900.0, 600.0])
             .with_min_inner_size([600.0, 400.0])
-            .with_title("KeyHub v0.7.2"),
+            .with_title("KeyHub v0.7.3"),
         ..Default::default()
     };
     eframe::run_native(
@@ -2087,7 +2087,7 @@ impl AppState {
                     .show(ui, |ui| {
                         ui.set_width(480.0);
                         ui.set_height(360.0);
-                        ui.heading("🔐 KeyHub v0.7.2");
+                        ui.heading("🔐 KeyHub v0.7.3");
                         ui.label("API Key 管理器 — 本地加密 vault + agent 密钥中枢");
                         ui.add_space(10.0);
                         ui.label("你的 key 只以密文存于 vault.json; 程序与 agent 使用时才取出。");

@@ -2,7 +2,7 @@
 
 **面向 AI Agent 时代的本地 API Key 管理器** — 加密存储、探活、CLI + 桌面 GUI，并让 AI Agent「用得到 key，但拿不到明文」。
 
-> 状态：开发中（v0.7.x）。许可证待定（见下方 License）。
+> 状态：v0.7.3 已发布（GUI 模态框配色待人工过目）。许可证：自研/专有（见下方 License）。
 
 ## 解决什么问题
 
@@ -93,13 +93,13 @@ src-tauri/src/
 
 ## 致谢（功能参考）
 
-设计与实现参考了以下开源项目（均保留各自许可，未随本仓库分发）：
+设计与实现参考了以下开源项目（均为其各自著作者的独立作品，未随本仓库分发，许可与各自仓库为准）：
 
-- [apim-cli](https://github.com/) — CLI + 厂商 recipe + 探活
-- [ApiVault-3](https://github.com/) — 加密 vault + 桌面 GUI
-- [keypaste](https://github.com/) — MCP bridge（Agent 按需取 key）
-- [OpenKeylet](https://github.com/) — 本地 MCP 凭据中继
-- [shush](https://github.com/) — env 注入 + 本地代理
+- apim-cli — CLI + 厂商 recipe + 探活
+- ApiVault-3 — 加密 vault + 桌面 GUI
+- keypaste — MCP bridge（Agent 按需取 key）
+- OpenKeylet — 本地 MCP 凭据中继
+- shush — env 注入 + 本地代理
 
 ## License
 
