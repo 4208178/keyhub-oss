@@ -1,5 +1,7 @@
 # KeyVault — 综合 API Key 管理桌面工具设计
 
+> ⚠️ **已过期/被取代（Deprecated / Superseded）** — 本文档描述早期的「KeyVault」设计（Tauri v2 + Python CLI + Web 前端），该方案**未实现**；当前 KeyHub 实际为 **Rust/egui 桌面应用 + CLI + MCP/代理/生命周期**（见 README / STATUS）。仅作历史参考，请勿按本文实现。
+
 ## 来源项目功能提取
 
 | 来源项目 | 提取的核心能力 | 实现方式 |
