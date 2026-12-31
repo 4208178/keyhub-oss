@@ -95,8 +95,10 @@ fn main() {
                 std::process::exit(1);
             }
         };
+        // 从 vault 同步自定义厂商到内存 (编辑/删除依赖此)
+        pm.sync_from_vault(&vault);
 
-        match cli::run_cli(&mut vault, &mut pm, &args) {
+        match cli::run_cli(&mut vault, &mut pm, &args, &master) {
             Ok(output) => {
                 println!("{}", output);
                 vault.lock();

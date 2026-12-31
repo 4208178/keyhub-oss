@@ -31,13 +31,18 @@ pub struct Crypto {
 
 impl Crypto {
     pub fn new(master_password: &str) -> Self {
-        let salt = Self::load_or_create_salt();
+        Self::new_in(&crate::app_dir(), master_password)
+    }
+
+    /// 指定目录派生密钥（盐文件也在该目录）
+    pub fn new_in(dir: &std::path::Path, master_password: &str) -> Self {
+        let salt = Self::load_or_create_salt_in(dir);
         let key = Self::derive_key(master_password, &salt);
         Crypto { key }
     }
 
-    fn load_or_create_salt() -> Vec<u8> {
-        let path = Self::salt_path();
+    fn load_or_create_salt_in(dir: &std::path::Path) -> Vec<u8> {
+        let path = dir.join(".keyhub_salt");
         if path.exists() {
             let data = fs::read(&path).unwrap_or_default();
             if data.len() >= SALT_LEN {
@@ -48,10 +53,6 @@ impl Crypto {
         rand::thread_rng().fill_bytes(&mut salt);
         let _ = fs::write(&path, &salt);
         salt
-    }
-
-    fn salt_path() -> PathBuf {
-        crate::app_dir().join(".keyhub_salt")
     }
 
     fn derive_key(password: &str, salt: &[u8]) -> [u8; 32] {
@@ -155,12 +156,19 @@ pub struct Vault {
     crypto: Crypto,
     pub(crate) data: VaultData,
     dirty: bool,
+    /// vault.json 绝对路径（便携/自定义目录下可能与 exe 邻居不同）
+    path: PathBuf,
 }
 
 impl Vault {
     pub fn open(master_password: &str) -> Result<Self, String> {
-        let crypto = Crypto::new(master_password);
-        let path = crate::app_dir().join(VAULT_FILE);
+        Self::open_with_dir(&crate::app_dir(), master_password)
+    }
+
+    /// 指定目录打开（测试/自定义路径用）
+    pub fn open_with_dir(dir: &std::path::Path, master_password: &str) -> Result<Self, String> {
+        let crypto = Crypto::new_in(dir, master_password);
+        let path = dir.join(VAULT_FILE);
 
         let data = if path.exists() {
             let raw = fs::read(&path).map_err(|e| format!("读取 vault.json 失败: {}", e))?;
@@ -177,6 +185,7 @@ impl Vault {
             crypto,
             data,
             dirty: false,
+            path,
         })
     }
 
@@ -187,14 +196,13 @@ impl Vault {
     }
 
     pub fn save(&mut self) -> Result<(), String> {
-        let path = crate::app_dir().join(VAULT_FILE);
+        let tmp = self.path.with_extension("json.tmp");
         let json = serde_json::to_vec(&self.data).map_err(|e| format!("序列化失败: {}", e))?;
         let encrypted = self.crypto.encrypt(&json);
 
         // Atomic write
-        let tmp = path.with_extension("json.tmp");
         fs::write(&tmp, &encrypted).map_err(|e| format!("写入临时文件失败: {}", e))?;
-        fs::rename(&tmp, &path).map_err(|e| {
+        fs::rename(&tmp, &self.path).map_err(|e| {
             let _ = fs::remove_file(&tmp);
             format!("替换 vault.json 失败: {}", e)
         })?;
@@ -345,6 +353,90 @@ impl Vault {
         self.dirty = true;
         Ok(())
     }
+
+    /// 修改/重命名自定义厂商 (id 变了会同步重映射该厂商下所有 key 的 provider)
+    /// 内置厂商以代码为准, 禁止修改 (与 sync_from_vault 保持一致)
+    pub fn update_provider(&mut self, old_id: &str, new: ProviderConfig) -> Result<(), String> {
+        if crate::provider::BUILTIN_IDS.contains(&old_id) {
+            return Err("内置厂商不能修改 (以代码为准)".into());
+        }
+        let idx = self
+            .data
+            .providers
+            .iter()
+            .position(|p| p.id == old_id)
+            .ok_or_else(|| format!("厂商不存在: {}", old_id))?;
+        if new.id != old_id {
+            if crate::provider::BUILTIN_IDS.contains(&new.id.as_str()) {
+                return Err(format!("不能改成内置厂商 ID: {}", new.id));
+            }
+            if self.data.providers.iter().any(|p| p.id == new.id) {
+                return Err(format!("厂商 ID 已存在: {}", new.id));
+            }
+            for k in self.data.keys.iter_mut() {
+                if k.provider == old_id {
+                    k.provider = new.id.clone();
+                }
+            }
+        }
+        self.data.providers[idx] = new;
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// 删除自定义厂商; cascade_keys=false 时若有 key 会拒绝 (避免孤儿 key)
+    /// 返回被删除的 key 数 (cascade 时含该厂商全部 key)
+    pub fn remove_provider(&mut self, id: &str, cascade_keys: bool) -> Result<usize, String> {
+        if crate::provider::BUILTIN_IDS.contains(&id) {
+            return Err("内置厂商不能删除".into());
+        }
+        if !self.data.providers.iter().any(|p| p.id == id) {
+            return Err(format!("厂商不存在: {}", id));
+        }
+        let key_count = self.data.keys.iter().filter(|k| k.provider == id).count();
+        if !cascade_keys && key_count > 0 {
+            return Err(format!(
+                "厂商 {} 有 {} 条密钥, 未选“一并删除”无法删除 (先删除 key 或勾选一并删除)",
+                id,
+                key_count
+            ));
+        }
+        self.data.providers.retain(|p| p.id != id);
+        if cascade_keys {
+            self.data.keys.retain(|k| k.provider != id);
+        }
+        self.dirty = true;
+        Ok(key_count)
+    }
+
+    /// 修改主密码: 验证旧密码 (用旧密钥解密磁盘 vault.json), 再用新密码重加密整份 vault (salt 不变, 密钥重算)
+    pub fn change_password(&mut self, old_pw: &str, new_pw: &str) -> Result<(), String> {
+        if new_pw.trim().is_empty() {
+            return Err("新密码不能为空".into());
+        }
+        if new_pw == old_pw {
+            return Err("新密码不能和旧密码一样".into());
+        }
+        let path = self.path.clone();
+        let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+        let raw = std::fs::read(&path).map_err(|e| format!("读取 vault.json 失败: {}", e))?;
+        let old_crypto = Crypto::new_in(dir, old_pw);
+        if old_crypto.decrypt(&raw).is_empty() {
+            return Err("当前密码错误".into());
+        }
+        let json = serde_json::to_vec(&self.data).map_err(|e| format!("序列化失败: {}", e))?;
+        let new_crypto = Crypto::new_in(dir, new_pw);
+        let encrypted = new_crypto.encrypt(&json);
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, &encrypted).map_err(|e| format!("写入临时文件失败: {}", e))?;
+        std::fs::rename(&tmp, &path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("替换 vault.json 失败: {}", e)
+        })?;
+        self.crypto = new_crypto;
+        self.dirty = false;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -352,8 +444,82 @@ mod tests {
     use super::*;
 
     #[test]
+    fn change_password_roundtrip_cli_flow() {
+        // 模拟 CLI: 设置 KEYHUB_CONFIG_DIR + Vault::open(app_dir) + change_password + 重新 open
+        let dir = std::env::temp_dir().join(format!("kh_pw_cli_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // SAFETY: 单测/串行环境设置 env
+        std::env::set_var("KEYHUB_CONFIG_DIR", &dir);
+        let mut v = Vault::open("old1").unwrap();
+        v.add_key(VaultKey {
+            provider: "p1".into(),
+            alias: "k".into(),
+            token: "tok1".into(),
+            group: None,
+            note: None,
+            created_at: "1".into(),
+            sensitive: false,
+            expires_at: None,
+        })
+        .unwrap();
+        v.save().unwrap();
+
+        v.change_password("old1", "new1").unwrap();
+
+        // 重新 open(app_dir) 用新密码
+        let v2 = Vault::open("new1").expect("CLI 流程: 新密码应能打开");
+        assert_eq!(v2.list_keys().len(), 1);
+        assert_eq!(v2.list_keys()[0].token, "tok1");
+        // 旧密码应失败
+        assert!(Vault::open("old1").is_err(), "旧密码不应能打开");
+
+        // 模拟 main.rs: run_cli 后 vault.lock() 再存盘, 验证不破坏
+        let mut v3 = Vault::open("new1").unwrap();
+        v3.lock();
+        let v4 = Vault::open("new1").expect("lock 后新密码应仍能打开");
+        assert_eq!(v4.list_keys()[0].token, "tok1");
+
+        let _ = std::env::remove_var("KEYHUB_CONFIG_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn change_password_roundtrip() {
+        // 用临时目录构造 vault, 改密码后旧失败新成功
+        let dir = std::env::temp_dir().join(format!("kh_pw_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 通过 app_dir 指向该目录: 这里直接测 Crypto 层逻辑
+        let mut v = Vault::open_with_dir(&dir, "old1").unwrap();
+        v.add_key(VaultKey {
+            provider: "p1".into(),
+            alias: "k".into(),
+            token: "tok1".into(),
+            group: None,
+            note: None,
+            created_at: "1".into(),
+            sensitive: false,
+            expires_at: None,
+        })
+        .unwrap();
+        v.save().unwrap();
+
+        // 改密
+        v.change_password("old1", "new1").unwrap();
+
+        // 旧密码应失败
+        assert!(Vault::open_with_dir(&dir, "old1").is_err(), "旧密码仍能打开");
+        // 新密码应能打开且数据完整
+        let v2 = Vault::open_with_dir(&dir, "new1").expect("新密码应能打开");
+        assert_eq!(v2.list_keys().len(), 1);
+        assert_eq!(v2.list_keys()[0].token, "tok1");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn old_vault_without_sensitive_defaults_false() {
-        // 老 vault (v0.5.0 之前) 的 VaultKey JSON 没有 sensitive 字段
         let json = r#"{"provider":"deepseek","alias":"main","token":"sk-x","group":null,"note":null,"created_at":"1"}"#;
         let k: VaultKey = serde_json::from_str(json).unwrap();
         assert!(!k.sensitive);
@@ -376,6 +542,7 @@ mod tests {
             crypto: Crypto::new("pw"),
             data: VaultData::new(),
             dirty: false,
+            path: std::path::PathBuf::from("vault.json"),
         };
         v.add_key(VaultKey {
             provider: "openai".into(),

@@ -400,6 +400,39 @@ impl ProviderManager {
         }
     }
 
+    /// 修改/重命名自定义厂商 (内存态; id 变了需要调用方重映射 key — 见 Vault::update_provider)
+    pub fn update_user(&mut self, old_id: &str, recipe: Recipe) -> Result<(), String> {
+        if BUILTIN_IDS.contains(&old_id) {
+            return Err("内置厂商不能修改 (以代码为准)".into());
+        }
+        if !self.recipes.contains_key(old_id) {
+            return Err(format!("厂商不存在: {}", old_id));
+        }
+        if recipe.id != old_id {
+            if BUILTIN_IDS.contains(&recipe.id.as_str()) {
+                return Err(format!("不能改成内置厂商 ID: {}", recipe.id));
+            }
+            if self.recipes.contains_key(&recipe.id) {
+                return Err(format!("厂商 ID 已存在: {}", recipe.id));
+            }
+            // 复用 add_user 的 id 校验
+            if recipe.id.is_empty()
+                || recipe.id.chars().any(|c| {
+                    c.is_whitespace()
+                        || matches!(
+                            c,
+                            '/' | '\\' | '?' | '#' | '%' | ':' | '"' | '<' | '>' | '|'
+                        )
+                })
+            {
+                return Err("厂商 ID 不能含空白或 / \\ ? # % : \" < > | 等字符 (中文允许)".into());
+            }
+        }
+        self.recipes.remove(old_id);
+        self.recipes.insert(recipe.id.clone(), recipe);
+        Ok(())
+    }
+
     /// 从 vault 的 providers 同步用户自定义厂商
     /// 内置厂商的配置 (健康检查/余额 API) 以代码为准, 不被 vault 里的旧副本覆盖
     pub fn sync_from_vault(&mut self, vault: &Vault) {

@@ -3,15 +3,80 @@
 use crate::provider::{ProviderManager, Recipe};
 use crate::vault::{Vault, VaultKey};
 use eframe::egui;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::Mutex;
 
-#[derive(Clone)]
+// ---- Fluent2/Carbon 主题 token (egui 无 design token, 集中定义) ----
+// ---- Fluent 2 暗色 token (来源 Fluent 2 color tokens / design reference, 暗色) ----
+const BG1: egui::Color32 = egui::Color32::from_rgb(0x29, 0x29, 0x29); // 内容/窗口 (Background1)
+const BG2: egui::Color32 = egui::Color32::from_rgb(0x1f, 0x1f, 0x1f); // 面板/modal (Background2)
+const BG3: egui::Color32 = egui::Color32::from_rgb(0x14, 0x14, 0x14); // 页面/输入 (Background3)
+const FG1: egui::Color32 = egui::Color32::from_rgb(0xff, 0xff, 0xff); // 主文字 (Foreground1)
+const FG2: egui::Color32 = egui::Color32::from_rgb(0xd6, 0xd6, 0xd6); // 副文字 (Foreground2)
+const FG3: egui::Color32 = egui::Color32::from_rgb(0xad, 0xad, 0xad); // 占位/次要 (Foreground3)
+const BORDER: egui::Color32 = egui::Color32::from_rgb(0x66, 0x66, 0x66); // 描边 (Stroke1)
+const ACCENT: egui::Color32 = egui::Color32::from_rgb(0x11, 0x5e, 0xa3); // brandBackground (暗)
+const WARNING: egui::Color32 = egui::Color32::from_rgb(0xff, 0xb9, 0x00); // shared warning
+const DANGER: egui::Color32 = egui::Color32::from_rgb(0xc5, 0x0f, 0x1f); // shared danger
+// 弹窗表面 (比窗口/面板更亮) + 描边, 浮层一眼可分; PANEL_BG/ALT 只用于弹窗填充
+const PANEL_BG: egui::Color32 = egui::Color32::from_rgb(0x33, 0x33, 0x33);
+const PANEL_BG_ALT: egui::Color32 = egui::Color32::from_rgb(0x3a, 0x3a, 0x3a);
+const MODAL_BORDER: egui::Color32 = egui::Color32::from_rgb(0x8a, 0x8a, 0x8a);
+const TEXT_MUTED: egui::Color32 = FG2;
+
+/// 应用 Fluent 2 暗色视觉: 分层表面 + 文字层级 + 描边 + brand + 条纹 + widget 状态
+fn apply_theme(ctx: &egui::Context) {
+    let mut v = egui::Visuals::dark();
+    v.window_fill = BG1;
+    v.panel_fill = BG2;
+    v.extreme_bg_color = BG3;
+    v.override_text_color = Some(FG1); // 全局主文字 (weak/faint 自动衍生)
+    v.hyperlink_color = ACCENT;
+    v.selection.bg_fill = ACCENT;
+    v.selection.stroke = egui::Stroke::new(1.0, ACCENT);
+    v.striped = true;
+    let border = egui::Stroke::new(1.0, BORDER);
+    v.widgets.noninteractive.bg_fill = BG2; v.widgets.noninteractive.bg_stroke = border;
+    v.widgets.inactive.bg_fill = BG2; v.widgets.inactive.bg_stroke = border;
+    v.widgets.hovered.bg_fill = BG1; v.widgets.hovered.bg_stroke = border;
+    v.widgets.active.bg_fill = ACCENT; v.widgets.active.bg_stroke = border;
+    ctx.set_style(egui::Style { visuals: v, ..Default::default() });
+}
+
+/// 弹窗背板: 压暗 GUI + 阻断点击/拖拽, 让弹窗浮层清晰 (Middle 在内容上、Foreground 弹窗在其上)
+fn modal_backdrop(ctx: &egui::Context) {
+    let screen = ctx.screen_rect();
+    egui::Area::new(egui::Id::new("modal_backdrop"))
+        .order(egui::Order::Middle)
+        .fixed_pos(egui::pos2(0.0, 0.0))
+        .show(ctx, |ui| {
+            ui.painter().rect(screen, 0.0, egui::Color32::from_black_alpha(150), egui::Stroke::NONE);
+            // 全屏不可见区域吞掉输入, 阻断背后 GUI
+            let _ = ui.allocate_rect(screen, egui::Sense::click());
+        });
+}
+
+/// 主按钮 (Fluent 蓝底 + 白字)
+fn primary_button(ui: &mut egui::Ui, text: &str) -> bool {
+    ui.add(
+        egui::Button::new(egui::RichText::new(text).color(egui::Color32::WHITE).size(15.0))
+            .fill(ACCENT)
+            .min_size(egui::vec2(110.0, 28.0)),
+    )
+    .clicked()
+}
+
+#[derive(Clone, PartialEq)]
 pub enum Modal {
     None,
     AddKey,
     EditKey(String, String),
     AddProvider,
+    EditProvider(String),
+    ManageProviders,
+    ChangePassword,
+    BulkDelete(usize),
     Export,
     Scan,
     Audit,
@@ -45,6 +110,7 @@ pub struct AppState {
     unlock_error: String,
     search: String,
     selected_provider: Option<String>,
+    selected: HashSet<(String, String)>,
     modal: Modal,
     probe_results: Arc<Mutex<Vec<ProbeResult>>>,
     /// 探活是否进行中 (v0.4.5: Arc<AtomicBool> 让后台线程结束时能复位)
@@ -87,6 +153,15 @@ pub struct AppState {
     scan_message: String,
     /// 添加自定义厂商弹窗的错误提示 (v0.7.1: 失败不再静默吞掉)
     provider_error: String,
+    /// 修改密码弹窗字段
+    pw_current: String,
+    pw_new: String,
+    pw_confirm: String,
+    pw_error: String,
+    /// 厂商管理: 待确认删除的厂商 id (有 key 时需二次确认)
+    provider_delete_confirm: Option<String>,
+    /// 编辑厂商时记录旧 id (可改 id)
+    provider_edit_id: Option<String>,
 }
 
 impl AppState {
@@ -100,6 +175,7 @@ impl AppState {
             unlock_error: String::new(),
             search: String::new(),
             selected_provider: None,
+            selected: HashSet::new(),
             modal: Modal::None,
             probe_results: Arc::new(Mutex::new(Vec::new())),
             probe_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -130,6 +206,12 @@ impl AppState {
             scan_custom_path: String::new(),
             scan_message: String::new(),
             provider_error: String::new(),
+            pw_current: String::new(),
+            pw_new: String::new(),
+            pw_confirm: String::new(),
+            pw_error: String::new(),
+            provider_delete_confirm: None,
+            provider_edit_id: None,
         }
     }
 
@@ -381,10 +463,7 @@ impl AppState {
 
 impl eframe::App for AppState {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        ctx.set_style(egui::Style {
-            visuals: egui::Visuals::dark(),
-            ..Default::default()
-        });
+        apply_theme(ctx);
 
         if self.show_unlock {
             self.render_unlock(ctx);
@@ -393,11 +472,18 @@ impl eframe::App for AppState {
         }
 
         let modal = self.modal.clone();
+        if modal != Modal::None {
+            modal_backdrop(ctx); // 压暗 GUI + 阻断点击, 弹窗浮层清晰
+        }
         match modal {
             Modal::None => {}
             Modal::AddKey => self.render_add_key(ctx),
             Modal::EditKey(p, a) => self.render_edit_key(ctx, &p, &a),
             Modal::AddProvider => self.render_add_provider(ctx),
+            Modal::EditProvider(old_id) => self.render_edit_provider(ctx, &old_id),
+            Modal::ManageProviders => self.render_manage_providers(ctx),
+            Modal::ChangePassword => self.render_change_password(ctx),
+            Modal::BulkDelete(n) => self.render_bulk_delete(ctx, n),
             Modal::Export => self.render_export(ctx),
             Modal::Scan => self.render_scan(ctx),
             Modal::Audit => self.render_audit(ctx),
@@ -436,7 +522,7 @@ impl AppState {
             ))
             .show(ctx, |ui| {
                 ui.add_space(20.0);
-                ui.heading("🔐 KeyHub v0.7.0");
+                ui.heading("🔐 KeyHub v0.7.1");
                 ui.label("API Key 管理器");
                 ui.add_space(20.0);
                 ui.add_sized(
@@ -496,9 +582,27 @@ impl AppState {
         // 顶部工具栏 (TopBottomPanel 才能锚定到窗口顶边)
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.heading("KeyHub v0.7.0");
+                ui.heading("KeyHub v0.7.1");
+                ui.separator();
+                // 高频主操作 (Fluent: 常操作第一眼可见)
+                if primary_button(ui, "➕ 添加密钥") {
+                    self.open_add_key();
+                }
+                if ui.button("📥 扫描导入").clicked() {
+                    self.scan_found = crate::scanner::scan_all();
+                    self.scan_selected = vec![true; self.scan_found.len()];
+                    self.modal = Modal::Scan;
+                }
                 ui.separator();
                 ui.menu_button("文件", |ui| {
+                    if ui.button("🔑 修改密码…").clicked() {
+                        self.pw_current.clear();
+                        self.pw_new.clear();
+                        self.pw_confirm.clear();
+                        self.pw_error.clear();
+                        self.modal = Modal::ChangePassword;
+                    }
+                    ui.separator();
                     if ui.button("📤 导出…").clicked() {
                         self.modal = Modal::Export;
                     }
@@ -513,16 +617,6 @@ impl AppState {
                         }
                     }
                 });
-                ui.menu_button("密钥", |ui| {
-                    if ui.button("➕ 添加密钥…").clicked() {
-                        self.open_add_key();
-                    }
-                    if ui.button("📥 扫描导入…").clicked() {
-                        self.scan_found = crate::scanner::scan_all();
-                        self.scan_selected = vec![true; self.scan_found.len()];
-                        self.modal = Modal::Scan;
-                    }
-                });
                 ui.menu_button("工具", |ui| {
                     if ui.button("🔍 探活").clicked() {
                         self.run_probe();
@@ -534,6 +628,7 @@ impl AppState {
                     {
                         self.run_balance_all();
                     }
+                    ui.separator();
                     if ui.button("🤖 Agent 用量…").clicked() {
                         self.agent_usage_cache = crate::audit::aggregate_by_agent(
                             &crate::audit::query(None, None, None, 100_000),
@@ -563,11 +658,12 @@ impl AppState {
                     if ui.button("🔒 锁定").clicked() {
                         self.lock();
                     }
-                    ui.add_sized(
-                        [200.0, 24.0],
-                        egui::TextEdit::singleline(&mut self.search).hint_text("厂商或别名..."),
-                    );
                     ui.label("搜索:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.search)
+                            .hint_text("🔍 厂商或别名...")
+                            .desired_width(200.0),
+                    );
                 });
             });
         });
@@ -675,7 +771,13 @@ impl AppState {
                 ui.add_space(5.0);
                 if ui.button("➕ 自定义厂商").clicked() {
                     self.provider_draft = Recipe::empty();
+                    self.provider_edit_id = None;
+                    self.provider_error.clear();
                     self.modal = Modal::AddProvider;
+                }
+                if ui.button("⚙ 厂商管理…").clicked() {
+                    self.provider_delete_confirm = None;
+                    self.modal = Modal::ManageProviders;
                 }
                 ui.add_space(5.0);
                 if ui.button("全部").clicked() {
@@ -691,7 +793,7 @@ impl AppState {
                         egui::Color32::WHITE
                     };
                     let btn = egui::Button::new(&recipe.name)
-                        .fill(egui::Color32::from_rgb(40, 45, 65))
+                        .fill(PANEL_BG_ALT).stroke(egui::Stroke::new(1.0, MODAL_BORDER))
                         .stroke(egui::Stroke::new(if active { 2.0 } else { 0.0 }, color));
                     let resp = ui.add(btn);
                     if resp.clicked() {
@@ -708,6 +810,15 @@ impl AppState {
     }
 
     fn render_keys(&mut self, ui: &mut egui::Ui) {
+        // 每帧剪掉已失效的选中 (删除/改厂商ID/改别名后自动清理, 避免孤儿选中)
+        if let Some(v) = &self.vault {
+            let live: HashSet<(String, String)> = v
+                .list_keys()
+                .iter()
+                .map(|k| (k.provider.clone(), k.alias.clone()))
+                .collect();
+            self.selected.retain(|id| live.contains(id));
+        }
         let vault = match &self.vault {
             Some(v) => v,
             None => return,
@@ -722,25 +833,92 @@ impl AppState {
                 k.provider.to_lowercase().contains(&s) || k.alias.to_lowercase().contains(&s)
             });
         }
+        // 批量操作栏 (有选中时显示, Carbon 批量处理)
+        let selected_count = self.selected.len();
+        if selected_count > 0 {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(format!("已选 {} 条", selected_count)).strong());
+                if ui.button("📋 复制已选 token").clicked() {
+                    let tokens: Vec<String> = self
+                        .vault
+                        .as_ref()
+                        .map(|v| {
+                            v.list_keys()
+                                .iter()
+                                .filter(|k| self.selected.contains(&(k.provider.clone(), k.alias.clone())))
+                                .map(|k| k.token.clone())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if !tokens.is_empty() {
+                        let joined = tokens.join("\n");
+                        ui.output_mut(|o| o.copied_text = joined.clone());
+                        self.clip_guard.arm(&joined, self.settings.clipboard_autoclear);
+                        self.scan_message = format!("已复制 {} 条 token", tokens.len());
+                    }
+                }
+                if ui.button("🗑️ 删除已选").clicked() {
+                    self.modal = Modal::BulkDelete(selected_count);
+                }
+                if ui.button("清空选择").clicked() {
+                    self.selected.clear();
+                }
+            });
+            ui.add_space(4.0);
+        }
+
+        // 空态: 无数据 vs 无匹配 (Carbon 空状态条)
         if keys.is_empty() {
+            let has_any = self.vault.as_ref().map(|v| !v.list_keys().is_empty()).unwrap_or(false);
             ui.centered_and_justified(|ui| {
-                ui.heading("没有密钥");
-                ui.label("点击「➕ 添加密钥」开始");
+                ui.vertical_centered(|ui| {
+                    ui.add_space(28.0);
+                    if has_any {
+                        ui.heading("🔍 无匹配");
+                        ui.colored_label(TEXT_MUTED, "没有匹配的密钥，换个搜索词或清空筛选");
+                        if ui.button("清除搜索/筛选").clicked() {
+                            self.search.clear();
+                            self.selected_provider = None;
+                        }
+                    } else {
+                        ui.heading("📭 暂无密钥");
+                        ui.label("还没有密钥，添加第一个开始");
+                        if primary_button(ui, "➕ 添加密钥") {
+                            self.open_add_key();
+                        }
+                    }
+                    ui.add_space(28.0);
+                });
             });
             return;
         }
+
+        // 8 列: [选择][厂商][别名][分组][Token][到期][备注][操作]
+        let visible_ids: Vec<(String, String)> = keys.iter().map(|k| (k.provider.clone(), k.alias.clone())).collect();
+        let all_visible_selected = !visible_ids.is_empty() && visible_ids.iter().all(|id| self.selected.contains(id));
         egui::Grid::new(egui::Id::new("key_grid"))
-            .num_columns(6)
+            .num_columns(8)
+            .spacing([6.0, 4.0])
             .striped(true)
             .show(ui, |ui| {
+                // 表头: 全选 + 7 列
+                let mut sel_all = all_visible_selected;
+                if ui.checkbox(&mut sel_all, "全选").changed() {
+                    if sel_all {
+                        for id in &visible_ids { self.selected.insert(id.clone()); }
+                    } else {
+                        self.selected.clear();
+                    }
+                }
                 ui.label("厂商");
                 ui.label("别名");
                 ui.label("分组");
                 ui.label("Token");
+                ui.label("到期");
                 ui.label("备注");
                 ui.label("操作");
                 ui.end_row(); // 表头行必须显式结束, 否则第一条数据并进表头行导致整行右移
-                for key in keys {
+                for key in keys.iter() {
                     let masked = Vault::masked_token(&key);
                     // 显示厂商名而非内部 ID (自定义厂商的名称也生效)
                     let provider_display = self
@@ -748,16 +926,24 @@ impl AppState {
                         .get(&key.provider)
                         .map(|r| r.name.clone())
                         .unwrap_or_else(|| key.provider.clone());
-                    ui.label(&provider_display);
                     // B1.3: 敏感 key 显示 🔒 标记
                     let alias_display = if key.sensitive {
                         format!("{} 🔒", key.alias)
                     } else {
                         key.alias.clone()
                     };
+                    let id = (key.provider.clone(), key.alias.clone());
+                    let mut on = self.selected.contains(&id);
+                    if ui.checkbox(&mut on, "").changed() {
+                        if on { self.selected.insert(id.clone()); } else { self.selected.remove(&id); }
+                    }
+                    ui.label(&provider_display);
                     ui.label(&alias_display);
-                    // B3.2: 到期徽标 (7 天内黄色 / 已过期红色 / 格式错提示)
-                    if let Some(d) = key.expires_at.as_deref().filter(|s| !s.trim().is_empty()) {
+                    ui.label(key.group.as_deref().unwrap_or("—"));
+                    ui.label(&masked);
+                    // B3.2: 到期独立列 (7 天内黄 / 过期红 / 格式错提示)
+                    match key.expires_at.as_deref().filter(|s| !s.trim().is_empty()) {
+                        Some(d) => {
                         match crate::lifecycle::expiry_state(Some(d), 7) {
                             Some((days, _)) => {
                                 let txt = if days < 0 {
@@ -767,20 +953,18 @@ impl AppState {
                                 } else {
                                     format!("⏰ {} 天后到期", days)
                                 };
-                                let color = if days < 0 {
-                                    egui::Color32::RED
-                                } else {
-                                    egui::Color32::YELLOW
-                                };
+                                let color = if days < 0 { DANGER } else { WARNING };
                                 ui.colored_label(color, txt);
                             }
                             None => {
-                                ui.colored_label(egui::Color32::RED, "⚠ 到期日格式错误");
+                                ui.colored_label(DANGER, "⚠ 格式错误");
                             }
                         }
                     }
-                    ui.label(key.group.as_deref().unwrap_or("—"));
-                    ui.label(&masked);
+                    None => {
+                        ui.label("—");
+                    }
+                    }
                     ui.label(key.note.as_deref().unwrap_or(""));
                     ui.horizontal(|ui| {
                         // 有余额 API 的厂商才显示「额度」按钮 (OpenAI 等订阅制无此入口)
@@ -814,10 +998,62 @@ impl AppState {
                                 let _ = v.delete_key(&key.provider, &key.alias);
                                 v.save().ok();
                             }
+                            self.selected.remove(&id);
                         }
                     });
                     ui.end_row();
                 }
+            });
+    }
+
+    /// 批量删除确认: 弹出 n 条(含敏感提示), 确认后逐条 delete_key + 保存 + 清选中
+    fn render_bulk_delete(&mut self, ctx: &egui::Context, n: usize) {
+        // 预览是否含敏感 key
+        let mut has_sensitive = false;
+        if let Some(v) = &self.vault {
+            has_sensitive = v
+                .list_keys()
+                .iter()
+                .filter(|k| self.selected.contains(&(k.provider.clone(), k.alias.clone())))
+                .any(|k| k.sensitive);
+        }
+        egui::Area::new(egui::Id::new("bulk_delete_modal"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(
+                ctx.screen_rect().center().x - 220.0,
+                ctx.screen_rect().center().y - 110.0,
+            ))
+            .show(ctx, |ui| {
+                egui::Frame::default()
+                    .rounding(egui::Rounding::same(10.0))
+                    .fill(PANEL_BG_ALT).stroke(egui::Stroke::new(1.0, MODAL_BORDER))
+                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(70, 76, 100)))
+                    .show(ui, |ui| {
+                        ui.set_width(440.0);
+                        ui.heading("🗑️ 批量删除密钥");
+                        ui.label(format!("将删除选中的 {} 条密钥（含对应 token），此操作不可撤销。", n));
+                        if has_sensitive {
+                            ui.colored_label(DANGER, "⚠ 选中含敏感 key（需人工审批才可取明文，删除不受此限）");
+                        }
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if primary_button(ui, "确认删除") {
+                                let ids: Vec<(String, String)> = self.selected.iter().cloned().collect();
+                                if let Some(v) = self.vault.as_mut() {
+                                    for (p, a) in &ids {
+                                        let _ = v.delete_key(p, a);
+                                    }
+                                    v.save().ok();
+                                }
+                                self.selected.clear();
+                                self.modal = Modal::None;
+                                self.scan_message = format!("已删除 {} 条密钥", ids.len());
+                            }
+                            if ui.button("取消").clicked() {
+                                self.modal = Modal::None;
+                            }
+                        });
+                    });
             });
     }
 
@@ -917,7 +1153,7 @@ impl AppState {
             .show(ctx, |ui| {
                 egui::Frame::default()
                     .rounding(egui::Rounding::same(8.0))
-                    .fill(egui::Color32::from_rgb(35, 38, 55))
+                    .fill(PANEL_BG).stroke(egui::Stroke::new(1.0, MODAL_BORDER))
                     .show(ui, |ui| {
                         ui.heading("➕ 添加密钥");
                         ui.add_space(10.0);
@@ -1004,7 +1240,7 @@ impl AppState {
             .show(ctx, |ui| {
                 egui::Frame::default()
                     .rounding(egui::Rounding::same(8.0))
-                    .fill(egui::Color32::from_rgb(35, 38, 55))
+                    .fill(PANEL_BG).stroke(egui::Stroke::new(1.0, MODAL_BORDER))
                     .show(ui, |ui| {
                         ui.heading("✏️ 编辑密钥");
                         ui.add_space(10.0);
@@ -1116,7 +1352,7 @@ impl AppState {
             .show(ctx, |ui| {
                 egui::Frame::default()
                     .rounding(egui::Rounding::same(8.0))
-                    .fill(egui::Color32::from_rgb(35, 38, 55))
+                    .fill(PANEL_BG).stroke(egui::Stroke::new(1.0, MODAL_BORDER))
                     .show(ui, |ui| {
                         ui.heading("➕ 添加自定义厂商");
                         ui.add_space(10.0);
@@ -1194,6 +1430,288 @@ impl AppState {
             });
     }
 
+    /// 编辑自定义厂商: id 可改 (改了 vault 里该厂商下所有 key 的 provider 自动重映射)
+    fn render_edit_provider(&mut self, ctx: &egui::Context, old_id: &str) {
+        // 打开时预填 (只读一次)
+        if self.provider_edit_id.as_deref() != Some(old_id) {
+            if let Some(v) = self.vault.as_ref() {
+                if let Some(p) = v.list_providers().into_iter().find(|p| p.id == old_id) {
+                    self.provider_draft = crate::provider::Recipe::from_config(&p);
+                }
+            }
+            self.provider_edit_id = Some(old_id.into());
+            self.provider_error.clear();
+        }
+        egui::Area::new(egui::Id::new("edit_provider_modal"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(
+                ctx.screen_rect().center().x - 200.0,
+                ctx.screen_rect().center().y - 180.0,
+            ))
+            .show(ctx, |ui| {
+                egui::Frame::default()
+                    .rounding(egui::Rounding::same(8.0))
+                    .fill(PANEL_BG).stroke(egui::Stroke::new(1.0, MODAL_BORDER))
+                    .show(ui, |ui| {
+                        ui.heading("✏️ 编辑厂商");
+                        ui.label(format!("旧 ID: {}", old_id));
+                        ui.add_space(6.0);
+                        ui.add_sized(
+                            [300.0, 24.0],
+                            egui::TextEdit::singleline(&mut self.provider_draft.id)
+                                .hint_text("ID (可用中文, 如: 我的网关)"),
+                        );
+                        ui.add_sized(
+                            [300.0, 24.0],
+                            egui::TextEdit::singleline(&mut self.provider_draft.name)
+                                .hint_text("名称 (如: 我的网关)"),
+                        );
+                        ui.add_sized(
+                            [300.0, 24.0],
+                            egui::TextEdit::singleline(&mut self.provider_draft.base_url)
+                                .hint_text("Base URL (如: http://localhost:3000)"),
+                        );
+                        ui.add_sized(
+                            [300.0, 24.0],
+                            egui::TextEdit::singleline(&mut self.provider_draft.health_url)
+                                .hint_text("探活 URL (如: {base_url}/v1/models)"),
+                        );
+                        let auth_names = ["bearer", "x-api-key", "api-key"];
+                        let mut auth_idx = auth_names
+                            .iter()
+                            .position(|a| **a == self.provider_draft.auth_kind)
+                            .unwrap_or(0);
+                        ui.horizontal(|ui| {
+                            ui.label("鉴权方式:");
+                            egui::ComboBox::from_id_salt("edit_auth_combo")
+                                .selected_text(auth_names[auth_idx])
+                                .show_index(ui, &mut auth_idx, auth_names.len(), |i: usize| auth_names[i]);
+                            self.provider_draft.auth_kind = auth_names[auth_idx].to_string();
+                        });
+                        if !self.provider_error.is_empty() {
+                            ui.colored_label(egui::Color32::RED, &self.provider_error);
+                        }
+                        ui.add_space(5.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("💾 保存").clicked() {
+                                self.provider_error.clear();
+                                let p = self.provider_draft.clone();
+                                if p.id.trim().is_empty() {
+                                    self.provider_error = "ID 不能为空".into();
+                                } else if p.base_url.trim().is_empty() {
+                                    self.provider_error = "Base URL 不能为空".into();
+                                } else if let Some(v) = self.vault.as_mut() {
+                                    // vault 先更新 (id 变会重映射 key), 再同步 pm; 失败回滚
+                                    let old_config = v
+                                        .list_providers()
+                                        .into_iter()
+                                        .find(|x| x.id == old_id);
+                                    match v.update_provider(old_id, p.to_config()) {
+                                        Ok(()) => {
+                                            if let Err(e) = self.pm.update_user(old_id, p.clone()) {
+                                                // pm 失败回滚 vault
+                                                if let Some(c) = old_config {
+                                                    let _ = v.update_provider(old_id, c);
+                                                }
+                                                self.provider_error = e;
+                                            } else if let Err(e) = v.save() {
+                                                self.provider_error = format!("保存 vault 失败: {}", e);
+                                            }
+                                        }
+                                        Err(e) => self.provider_error = e,
+                                    }
+                                } else {
+                                    self.provider_error = "vault 未解锁".into();
+                                }
+                                if self.provider_error.is_empty() {
+                                    self.provider_draft = crate::provider::Recipe::empty();
+                                    self.provider_edit_id = None;
+                                    self.modal = Modal::None;
+                                }
+                            }
+                            if ui.button("取消").clicked() {
+                                self.provider_edit_id = None;
+                                self.modal = Modal::None;
+                            }
+                        });
+                    });
+            });
+    }
+
+    /// 厂商管理: 列出全部厂商 (内置只读, 自定义可编辑/删除)
+    fn render_manage_providers(&mut self, ctx: &egui::Context) {
+        egui::Area::new(egui::Id::new("manage_providers_modal"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(
+                ctx.screen_rect().center().x - 280.0,
+                ctx.screen_rect().center().y - 220.0,
+            ))
+            .show(ctx, |ui| {
+                egui::Frame::default()
+                    .rounding(egui::Rounding::same(8.0))
+                    .fill(PANEL_BG).stroke(egui::Stroke::new(1.0, MODAL_BORDER))
+                    .show(ui, |ui| {
+                        ui.heading("⚙ 厂商管理");
+                        ui.label("自定义厂商可编辑/删除; 内置厂商以代码为准, 只读。");
+                        ui.add_space(6.0);
+                        let vendors: Vec<(String, String, bool, usize)> = match &self.vault {
+                            Some(v) => v
+                                .list_providers()
+                                .into_iter()
+                                .map(|p| {
+                                    let keys = self
+                                        .vault
+                                        .as_ref()
+                                        .map(|v| v.list_keys().iter().filter(|k| k.provider == p.id).count())
+                                        .unwrap_or(0);
+                                    (p.id.clone(), p.name.clone(), false, keys)
+                                })
+                                .collect(),
+                            None => Vec::new(),
+                        };
+                        let mut action: Option<(String, &'static str)> = None;
+                        for (id, name, is_builtin, key_count) in &vendors {
+                            ui.horizontal(|ui| {
+                                ui.label(format!("{} ({})", name, id));
+                                ui.label(if *is_builtin { "内置" } else { "自定义" });
+                                ui.label(if *key_count > 0 {
+                                    format!("{} key", key_count)
+                                } else {
+                                    "无 key".to_string()
+                                });
+                                if !*is_builtin {
+                                    if ui.button("✏️ 编辑").clicked() {
+                                        action = Some((id.clone(), "edit"));
+                                    }
+                                    let del_btn = ui.button("🗑 删除");
+                                    if del_btn.clicked() {
+                                        if *key_count > 0 && self.provider_delete_confirm.as_deref() != Some(id.as_str()) {
+                                            // 有 key: 先要求确认一并删除
+                                            self.provider_delete_confirm = Some(id.clone());
+                                        } else {
+                                            action = Some((id.clone(), "delete"));
+                                        }
+                                    }
+                                }
+                            });
+                            if *key_count > 0 && !*is_builtin
+                                && self.provider_delete_confirm.as_deref() == Some(id.as_str())
+                            {
+                                ui.horizontal(|ui| {
+                                    ui.label("该厂商有 key，删除将同时删除这些 key。确认?");
+                                    if ui.button("✅ 确认删除").clicked() {
+                                        action = Some((id.clone(), "delete"));
+                                    }
+                                    if ui.button("取消").clicked() {
+                                        self.provider_delete_confirm = None;
+                                    }
+                                });
+                            }
+                        }
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("关闭").clicked() {
+                                self.provider_delete_confirm = None;
+                                self.modal = Modal::None;
+                            }
+                        });
+                        // 执行动作
+                        if let Some((id, act)) = action {
+                            self.provider_delete_confirm = None;
+                            if act == "edit" {
+                                self.provider_edit_id = None; // 强制重新预填
+                                self.modal = Modal::EditProvider(id);
+                            } else {
+                                if let Some(v) = self.vault.as_mut() {
+                                    match v.remove_provider(&id, true) {
+                                        Ok(n) => {
+                                            self.pm.remove_user(&id);
+                                            let _ = v.save();
+                                            self.scan_message =
+                                                format!("已删除厂商 {} (并删 {} 条 key)", id, n);
+                                        }
+                                        Err(e) => self.provider_error = e,
+                                    }
+                                }
+                                self.modal = Modal::ManageProviders;
+                            }
+                        }
+                    });
+            });
+    }
+
+    /// 修改主密码: 验证旧密码 → 新密码 + 确认 → 重加密整份 vault
+    fn render_change_password(&mut self, ctx: &egui::Context) {
+        egui::Area::new(egui::Id::new("change_password_modal"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(
+                ctx.screen_rect().center().x - 220.0,
+                ctx.screen_rect().center().y - 180.0,
+            ))
+            .show(ctx, |ui| {
+                egui::Frame::default()
+                    .rounding(egui::Rounding::same(8.0))
+                    .fill(PANEL_BG).stroke(egui::Stroke::new(1.0, MODAL_BORDER))
+                    .show(ui, |ui| {
+                        ui.heading("🔑 修改登录密码");
+                        ui.label("改密码会用新密码重加密整个 vault，已存密钥不受影响。");
+                        ui.add_space(6.0);
+                        ui.add_sized(
+                            [300.0, 24.0],
+                            egui::TextEdit::singleline(&mut self.pw_current)
+                                .password(true)
+                                .hint_text("当前密码"),
+                        );
+                        ui.add_sized(
+                            [300.0, 24.0],
+                            egui::TextEdit::singleline(&mut self.pw_new)
+                                .password(true)
+                                .hint_text("新密码"),
+                        );
+                        ui.add_sized(
+                            [300.0, 24.0],
+                            egui::TextEdit::singleline(&mut self.pw_confirm)
+                                .password(true)
+                                .hint_text("确认新密码"),
+                        );
+                        if !self.pw_error.is_empty() {
+                            ui.colored_label(egui::Color32::RED, &self.pw_error);
+                        }
+                        ui.add_space(5.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("💾 修改").clicked() {
+                                self.pw_error.clear();
+                                if self.pw_new.is_empty() {
+                                    self.pw_error = "新密码不能为空".into();
+                                } else if self.pw_new != self.pw_confirm {
+                                    self.pw_error = "两次新密码不一致".into();
+                                } else if self.pw_new == self.pw_current {
+                                    self.pw_error = "新密码不能和旧密码一样".into();
+                                } else {
+                                    let res = match self.vault.as_mut() {
+                                        Some(v) => v.change_password(&self.pw_current, &self.pw_new),
+                                        None => Err("vault 未解锁".into()),
+                                    };
+                                    match res {
+                                        // change_password 已写盘并重置 crypto
+                                        Ok(()) => {
+                                            self.pw_current.clear();
+                                            self.pw_new.clear();
+                                            self.pw_confirm.clear();
+                                            self.modal = Modal::None;
+                                        }
+                                        Err(e) => self.pw_error = e,
+                                    }
+                                }
+                            }
+                            if ui.button("取消").clicked() {
+                                self.modal = Modal::None;
+                            }
+                        });
+                    });
+            });
+    }
+
     fn render_export(&mut self, ctx: &egui::Context) {
         egui::Area::new(egui::Id::new("export_modal"))
             .order(egui::Order::Foreground)
@@ -1204,7 +1722,7 @@ impl AppState {
             .show(ctx, |ui| {
                 egui::Frame::default()
                     .rounding(egui::Rounding::same(8.0))
-                    .fill(egui::Color32::from_rgb(35, 38, 55))
+                    .fill(PANEL_BG).stroke(egui::Stroke::new(1.0, MODAL_BORDER))
                     .show(ui, |ui| {
                         ui.heading("📤 导出密钥");
                         ui.add_space(10.0);
@@ -1400,7 +1918,7 @@ pub fn run_gui() -> Result<(), String> {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([900.0, 600.0])
             .with_min_inner_size([600.0, 400.0])
-            .with_title("KeyHub v0.7.0"),
+            .with_title("KeyHub v0.7.1"),
         ..Default::default()
     };
     eframe::run_native(
@@ -1424,7 +1942,7 @@ impl AppState {
             .show(ctx, |ui| {
                 egui::Frame::default()
                     .rounding(egui::Rounding::same(8.0))
-                    .fill(egui::Color32::from_rgb(35, 38, 55))
+                    .fill(PANEL_BG).stroke(egui::Stroke::new(1.0, MODAL_BORDER))
                     .show(ui, |ui| {
                         ui.set_width(640.0);
                         ui.set_height(480.0);
@@ -1499,7 +2017,7 @@ impl AppState {
             .show(ctx, |ui| {
                 egui::Frame::default()
                     .rounding(egui::Rounding::same(8.0))
-                    .fill(egui::Color32::from_rgb(35, 38, 55))
+                    .fill(PANEL_BG).stroke(egui::Stroke::new(1.0, MODAL_BORDER))
                     .show(ui, |ui| {
                         ui.set_width(680.0);
                         ui.set_height(480.0);
@@ -1565,11 +2083,11 @@ impl AppState {
             .show(ctx, |ui| {
                 egui::Frame::default()
                     .rounding(egui::Rounding::same(8.0))
-                    .fill(egui::Color32::from_rgb(35, 38, 55))
+                    .fill(PANEL_BG).stroke(egui::Stroke::new(1.0, MODAL_BORDER))
                     .show(ui, |ui| {
                         ui.set_width(480.0);
                         ui.set_height(360.0);
-                        ui.heading("🔐 KeyHub v0.7.0");
+                        ui.heading("🔐 KeyHub v0.7.1");
                         ui.label("API Key 管理器 — 本地加密 vault + agent 密钥中枢");
                         ui.add_space(10.0);
                         ui.label("你的 key 只以密文存于 vault.json; 程序与 agent 使用时才取出。");

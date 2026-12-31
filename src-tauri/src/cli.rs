@@ -29,6 +29,7 @@ pub fn run_cli(
     vault: &mut Vault,
     pm: &mut ProviderManager,
     args: &[String],
+    master_pw: &str,
 ) -> Result<String, String> {
     let cli = parse_args(args);
 
@@ -42,6 +43,7 @@ pub fn run_cli(
         "reject" => cmd_reject(&cli.args),
         "agents" => cmd_agents(),
         "provider" => cmd_provider(vault, pm, &cli.args),
+        "passwd" => cmd_passwd(vault, &cli.args, master_pw),
         "probe" => cmd_probe(vault, pm, &cli.args),
         "balance" => cmd_balance(vault, pm, &cli.args),
         "usage" => cmd_usage(),
@@ -78,6 +80,10 @@ fn help_text() -> String {
   agents                       查看 agent scope 白名单 (agents.json, 未配置则给模板, B1.1)
   provider list                列出全部厂商 (内置 + 自定义)
   provider add <id> <name> <base_url> [auth_kind]  添加自定义厂商 (B1.2 代理可用)
+  provider edit <old_id> <name> <base_url> [auth_kind]  修改自定义厂商配置 (id 不变)
+  provider rename <old_id> <new_id>                   重命名自定义厂商 (key 跟随迁移)
+  provider rm <id> [--keep-keys]                      删除自定义厂商 (默认一并删除其 key)
+  passwd <new_password>                               修改主密码 (用当前 KEYHUB_PASSWORD 校验旧密码)
   probe <provider>             探活指定厂商的所有 key
   balance <provider> [alias]   查询余额 (DeepSeek/Moonshot 等有余额 API 的厂商)
   usage                       查看代理今日用量 (每 key 请求数/字节, B2.4)
@@ -343,6 +349,72 @@ fn cmd_provider(
             }
             Ok(out)
         }
+        Some("edit") => {
+            // provider edit <old_id> <name> <base_url> [auth_kind]  (改配置, id 不变)
+            if args.len() < 4 {
+                return Err("用法: keyhub provider edit <old_id> <name> <base_url> [auth_kind]"
+                    .into());
+            }
+            let old_id = args[1].clone();
+            let recipe = Recipe {
+                id: old_id.clone(),
+                name: args[2].clone(),
+                base_url: args[3].clone(),
+                homepage: None,
+                auth_kind: args.get(4).cloned().unwrap_or_else(|| "bearer".into()),
+                health_method: "GET".into(),
+                health_url: "{base_url}/v1/models".into(),
+                balance_api: None,
+            };
+            vault
+                .update_provider(&old_id, recipe.to_config())
+                .map_err(|e| format!("vault 更新厂商失败: {}", e))?;
+            pm.update_user(&old_id, recipe)
+                .map_err(|e| format!("内存更新厂商失败: {}", e))?;
+            vault.save()?;
+            Ok(format!("已更新厂商: {} ({})", old_id, args[2]))
+        }
+        Some("rename") => {
+            // provider rename <old_id> <new_id>  (改 id, 自动重映射该厂商下所有 key)
+            if args.len() < 3 {
+                return Err("用法: keyhub provider rename <old_id> <new_id>".into());
+            }
+            let old_id = args[1].clone();
+            let new_id = args[2].clone();
+            let cur = vault
+                .list_providers()
+                .into_iter()
+                .find(|p| p.id == old_id)
+                .ok_or_else(|| format!("厂商不存在: {}", old_id))?;
+            let mut renamed = cur.clone();
+            renamed.id = new_id.clone();
+            vault
+                .update_provider(&old_id, renamed)
+                .map_err(|e| format!("vault 重命名失败: {}", e))?;
+            let mut recipe = pm
+                .get(&old_id)
+                .cloned()
+                .ok_or_else(|| format!("内存厂商不存在: {}", old_id))?;
+            recipe.id = new_id.clone();
+            pm.update_user(&old_id, recipe)
+                .map_err(|e| format!("内存重命名失败: {}", e))?;
+            vault.save()?;
+            Ok(format!("已重命名厂商: {} → {} (key 已跟随迁移)", old_id, new_id))
+        }
+        Some("rm") => {
+            // provider rm <id> [--keep-keys]  (删除自定义厂商; 默认一并删除其 key)
+            if args.is_empty() {
+                return Err("用法: keyhub provider rm <id> [--keep-keys]".into());
+            }
+            let id = args[1].clone();
+            let keep_keys = args.iter().skip(2).any(|a| a == "--keep-keys");
+            let n = vault
+                .remove_provider(&id, !keep_keys)
+                .map_err(|e| format!("vault 删除厂商失败: {}", e))?;
+            pm.remove_user(&id);
+            vault.save()?;
+            Ok(format!("已删除厂商: {} (并删 {} 条 key)", id, n))
+        }
         Some("add") => {
             if args.len() < 4 {
                 return Err("用法: keyhub provider add <id> <name> <base_url> [auth_kind]".into());
@@ -367,6 +439,19 @@ fn cmd_provider(
                 .into(),
         ),
     }
+}
+
+fn cmd_passwd(vault: &mut Vault, args: &[String], old_pw: &str) -> Result<String, String> {
+    // keyhub passwd <new_password>  (用当前进程的旧密码验证 + 写盘重加密)
+    if args.is_empty() {
+        return Err("用法: keyhub passwd <new_password>".into());
+    }
+    let new_pw = args[0].clone();
+    vault
+        .change_password(old_pw, &new_pw)
+        .map_err(|e| format!("修改密码失败: {}", e))?;
+    // change_password 已写盘并更新内存 crypto, 无需再 save
+    Ok("密码已修改".into())
 }
 
 fn cmd_probe(vault: &Vault, pm: &ProviderManager, args: &[String]) -> Result<String, String> {
