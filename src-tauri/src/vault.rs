@@ -333,10 +333,14 @@ impl Vault {
 
     pub fn masked_token(key: &VaultKey) -> String {
         let t = &key.token;
-        if t.len() <= 8 {
+        let chars: Vec<char> = t.chars().collect();
+        if chars.len() <= 8 {
             "****".to_string()
         } else {
-            format!("{}...{}", &t[..4], &t[t.len() - 4..])
+            // 按字符截取（不能用字节切片，中文等多字节会在中间切开 panic）
+            let head: String = chars[..4].iter().collect();
+            let tail: String = chars[chars.len() - 4..].iter().collect();
+            format!("{}...{}", head, tail)
         }
     }
 
