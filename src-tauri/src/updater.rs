@@ -13,7 +13,7 @@ use std::path::Path;
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const REPO: &str = "4208178/keyhub-oss";
 const API_URL: &str = "https://api.github.com/repos/4208178/keyhub-oss/releases/latest";
-const UA: &str = "KeyHub-updater/0.7.5";
+const UA: &str = "KeyHub-updater/0.7.6";
 
 #[derive(Clone, Debug, Default)]
 pub struct ReleaseInfo {
