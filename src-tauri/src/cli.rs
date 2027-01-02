@@ -51,6 +51,7 @@ pub fn run_cli(
         "inject" => cmd_inject(vault, &cli.args),
         "audit" => cmd_audit(&cli.args),
         "backup" => cmd_backup(&cli.args),
+        "restore" => cmd_restore(&cli.args, master_pw),
         "expire" => cmd_expire(vault, &cli.args),
         "trends" => Ok(cmd_trends()),
         "copy" => cmd_copy(vault, &cli.args),
@@ -89,7 +90,8 @@ fn help_text() -> String {
   usage                       查看代理今日用量 (每 key 请求数/字节, B2.4)
   agent-usage                 每 actor (agent) 用量报表: 调用/成败次数 + 取材 key + 最近活动 (B1.4)
   audit [--actor A] [--action X] [--key K] [--limit N]  查询审计日志 (B3.1)
-  backup [目录]              加密 vault 备份 (vault.json+盐, 默认 backups/) (B3.4)
+  backup [目录]              加密 vault 备份 (vault.json+盐, 默认 backups/, 每次一文件夹) (B3.4)
+  restore [目录]             从备份还原 (先安全备份当前→替换, 默认最新) (B3.5)
   expire <provider> <alias> <YYYY-MM-DD|->  设置/清除 key 到期日 (B3.2)
   trends                      探活成功率趋势 (今日) (B3.3)
   inject <provider> [alias] [--yes] [--force]  把 vault key 写入用户环境变量供 Codex/Claude/Hermes 用 (默认 dry-run; 已有值拒绝覆盖, --force 强写) (客户端注入)
@@ -532,6 +534,27 @@ fn cmd_backup(args: &[String]) -> Result<String, String> {
     });
     let (path, n) = crate::lifecycle::run_backup(&dest)?;
     Ok(format!("已备份 {} 个文件 → {}", n, path.display()))
+}
+
+/// 从备份还原: 安全备份当前 → 替换 vault.json+.keyhub_salt → 验证解锁
+fn cmd_restore(args: &[String], master_pw: &str) -> Result<String, String> {
+    let src: Option<std::path::PathBuf> = if let Some(d) = args.first() {
+        Some(std::path::PathBuf::from(d))
+    } else {
+        crate::lifecycle::list_backup_sources().into_iter().next().map(|(_, p)| p)
+    };
+    let src = match src {
+        Some(s) => s,
+        None => return Err("未找到备份（用法: keyhub restore <备份目录>；backups/ 也为空）".into()),
+    };
+    let out = crate::lifecycle::restore_backup(&src)?;
+    match Vault::open(master_pw) {
+        Ok(_) => Ok(format!("已从备份还原: {} (验证: 当前主密码可解锁)", out.display())),
+        Err(_) => Ok(format!(
+            "已还原文件 → {}，但当前主密码无法解锁 (备份可能用其他主密码)；安全备份在 backups/pre_restore_*",
+            out.display()
+        )),
+    }
 }
 
 /// B3.2: 设置/清除 key 到期日: expire <provider> <alias> <YYYY-MM-DD|-> (清空)

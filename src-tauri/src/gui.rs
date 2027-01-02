@@ -78,6 +78,7 @@ pub enum Modal {
     ChangePassword,
     BulkDelete(usize),
     Export,
+    Restore,
     Scan,
     Audit,
     AgentUsage,
@@ -134,6 +135,10 @@ pub struct AppState {
     edit_draft: VaultKey,
     provider_draft: Recipe,
     export_json: bool,
+    // 从备份还原弹窗状态 (v0.7.7)
+    restore_selected: Option<std::path::PathBuf>,
+    restore_confirm: bool,
+    restore_msg: String,
     // Option<String> 字段的文本编辑中转 (TextEdit 需要 &mut String,
     // 直接 as_deref().unwrap_or_default() 会绑到每帧临时值导致输入丢失)
     add_group_text: String,
@@ -245,6 +250,10 @@ impl AppState {
             edit_draft: VaultKey::empty(),
             provider_draft: Recipe::empty(),
             export_json: true,
+            // 从备份还原弹窗状态 (v0.7.7)
+            restore_selected: None,
+            restore_confirm: false,
+            restore_msg: String::new(),
             add_group_text: String::new(),
             edit_group_text: String::new(),
             edit_note_text: String::new(),
@@ -552,6 +561,7 @@ impl eframe::App for AppState {
             Modal::ChangePassword => self.render_change_password(ctx),
             Modal::BulkDelete(n) => self.render_bulk_delete(ctx, n),
             Modal::Export => self.render_export(ctx),
+            Modal::Restore => self.render_restore(ctx),
             Modal::Scan => self.render_scan(ctx),
             Modal::Audit => self.render_audit(ctx),
             Modal::AgentUsage => self.render_agent_usage(ctx),
@@ -682,6 +692,12 @@ impl AppState {
                             }
                             Err(e) => self.scan_message = format!("备份失败: {}", e),
                         }
+                    }
+                    if ui.button("🛡 从备份还原…").clicked() {
+                        self.restore_selected = None;
+                        self.restore_confirm = false;
+                        self.restore_msg.clear();
+                        self.modal = Modal::Restore;
                     }
                 });
                 ui.menu_button("工具", |ui| {
@@ -1863,6 +1879,78 @@ impl AppState {
                                 self.modal = Modal::None;
                             }
                         });
+                    });
+            });
+    }
+
+    /// v0.7.7: 从备份还原弹窗 (列 backups/, 选一个 → 安全备份当前 → 替换 vault → 重新解锁)
+    fn render_restore(&mut self, ctx: &egui::Context) {
+        egui::Area::new(egui::Id::new("restore_modal"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(
+                ctx.screen_rect().center().x - 240.0,
+                ctx.screen_rect().center().y - 200.0,
+            ))
+            .show(ctx, |ui| {
+                egui::Frame::default()
+                    .rounding(egui::Rounding::same(8.0))
+                    .fill(PANEL_BG)
+                    .stroke(egui::Stroke::new(1.0, MODAL_BORDER))
+                    .show(ui, |ui| {
+                        ui.set_width(480.0);
+                        ui.heading("🛡 从备份还原");
+                        ui.label("从 backups/ 选一个备份覆盖当前 vault。还原前会先自动备份当前（可回退）。");
+                        ui.add_space(8.0);
+                        let backups = crate::lifecycle::list_backup_sources();
+                        if backups.is_empty() {
+                            ui.label("未找到任何备份（backups/ 为空）。");
+                        } else {
+                            egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                                for (label, path) in &backups {
+                                    let selected = self.restore_selected.as_ref() == Some(path);
+                                    let txt = format!("{}   ({})", label, path.display());
+                                    if ui.selectable_label(selected, txt).clicked() {
+                                        self.restore_selected = Some(path.clone());
+                                        self.restore_confirm = false;
+                                        self.restore_msg.clear();
+                                    }
+                                }
+                            });
+                        }
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("取消").clicked() {
+                                self.modal = Modal::None;
+                            }
+                            let can = self.restore_selected.is_some();
+                            let btn = ui.add_enabled(can, egui::Button::new("⚠️ 还原选中"));
+                            if btn.clicked() {
+                                if self.restore_confirm {
+                                    if let Some(src) = self.restore_selected.clone() {
+                                        match crate::lifecycle::restore_backup(&src) {
+                                            Ok(_) => {
+                                                // 换新 vault 文件: 收起内存 vault, 要求重新解锁
+                                                self.vault = None;
+                                                self.show_unlock = true;
+                                                self.password.clear();
+                                                self.modal = Modal::None;
+                                                self.scan_message = "已从备份还原，请输入主密码解锁".into();
+                                            }
+                                            Err(e) => self.restore_msg = format!("还原失败: {}", e),
+                                        }
+                                    }
+                                } else {
+                                    self.restore_confirm = true;
+                                }
+                            }
+                            if self.restore_confirm {
+                                ui.label("⚠️ 再次确认: 将覆盖当前 vault");
+                            }
+                        });
+                        if !self.restore_msg.is_empty() {
+                            ui.add_space(6.0);
+                            ui.colored_label(egui::Color32::LIGHT_GREEN, &self.restore_msg);
+                        }
                     });
             });
     }

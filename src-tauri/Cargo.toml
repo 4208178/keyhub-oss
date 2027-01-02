@@ -1,6 +1,6 @@
 [package]
 name = "keyhub"
-version = "0.7.6"
+version = "0.7.7"
 description = "API Key 管理器 CLI — 加密存储 + 探活 + 余额查询 + egui GUI"
 authors = ["keyhub"]
 edition = "2021"

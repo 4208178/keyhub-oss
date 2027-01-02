@@ -157,11 +157,13 @@ pub fn run_backup(dest_dir: &str) -> Result<(PathBuf, usize), String> {
     let src_dir = crate::app_dir();
     let dest = PathBuf::from(dest_dir);
     std::fs::create_dir_all(&dest).map_err(|e| format!("创建目标目录失败: {}", e))?;
+    let bk = dest.join(today_stamp());
+    std::fs::create_dir_all(&bk).map_err(|e| format!("创建备份目录失败: {}", e))?;
     let mut n = 0;
     for name in ["vault.json", ".keyhub_salt"] {
         let from = src_dir.join(name);
         if from.exists() {
-            let to = dest.join(name);
+            let to = bk.join(name);
             std::fs::copy(&from, &to).map_err(|e| format!("拷贝 {} 失败: {}", name, e))?;
             n += 1;
         }
@@ -171,7 +173,62 @@ pub fn run_backup(dest_dir: &str) -> Result<(PathBuf, usize), String> {
     }
     // 写备份标记 (当前时间)
     let _ = std::fs::write(marker_path(), today_str());
-    Ok((dest.join("vault.json"), n))
+    Ok((bk.join("vault.json"), n))
+}
+
+/// 时间戳 (YYYYmmdd-HHMMSS), 用于备份/安全还原目录名 (唯一)
+pub fn today_stamp() -> String {
+    chrono::Local::now().format("%Y%m%d-%H%M%S").to_string()
+}
+
+/// 列出所有可还原备份: (标签, 含 vault.json + .keyhub_salt 的目录)
+/// 包括 backups/<timestamp>/ 子目录 (最新在前) 与 老格式 backups/ 自身 (若存在)
+fn list_backup_sources_in(base: &std::path::Path) -> Vec<(String, PathBuf)> {
+    let backups = base.join("backups");
+    let mut subs: Vec<(String, PathBuf)> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&backups) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() && p.join("vault.json").exists() && p.join(".keyhub_salt").exists() {
+                let label = p.file_name().and_then(|s| s.to_str()).unwrap_or("备份").to_string();
+                subs.push((label, p));
+            }
+        }
+    }
+    subs.sort_by(|a, b| b.0.cmp(&a.0)); // 时间戳名降序 = 最新在前
+    if backups.join("vault.json").exists() && backups.join(".keyhub_salt").exists() {
+        subs.push(("最近（原始备份）".to_string(), backups)); // 老格式放最后
+    }
+    subs
+}
+
+/// 列出所有可还原备份 (相对于当前 app_dir)
+pub fn list_backup_sources() -> Vec<(String, PathBuf)> {
+    list_backup_sources_in(&crate::app_dir())
+}
+
+/// 从备份还原: 安全备份当前 vault → 替换 app_dir/vault.json + .keyhub_salt
+fn restore_backup_in(base: &std::path::Path, src: &std::path::Path) -> Result<PathBuf, String> {
+    if !src.join("vault.json").exists() || !src.join(".keyhub_salt").exists() {
+        return Err("备份目录缺少 vault.json 或 .keyhub_salt".into());
+    }
+    let app = base;
+    let safety = app.join("backups").join(format!("pre_restore_{}", today_stamp()));
+    std::fs::create_dir_all(&safety).map_err(|e| format!("创建安全备份目录失败: {}", e))?;
+    for name in ["vault.json", ".keyhub_salt"] {
+        let from = app.join(name);
+        if from.exists() {
+            std::fs::copy(&from, safety.join(name)).map_err(|e| format!("安全备份 {} 失败: {}", name, e))?;
+        }
+    }
+    std::fs::copy(src.join("vault.json"), app.join("vault.json")).map_err(|e| format!("还原 vault.json 失败: {}", e))?;
+    std::fs::copy(src.join(".keyhub_salt"), app.join(".keyhub_salt")).map_err(|e| format!("还原 .keyhub_salt 失败: {}", e))?;
+    Ok(app.join("vault.json"))
+}
+
+/// 从备份还原 (相对于当前 app_dir)
+pub fn restore_backup(src: &std::path::Path) -> Result<PathBuf, String> {
+    restore_backup_in(&crate::app_dir(), src)
 }
 
 /// 文件修改时间距今天数 ( vault.json 变更多久了 — 提醒文案用)
@@ -235,6 +292,42 @@ mod tests {
         // 无备份标记 (测试环境 app_dir 通常没有 .keyhub_last_backup) → 提醒
         // remind_days=0 时任何超过 0 天都提醒; 有标记且天才 0 → 不提醒
         assert!(backup_needed(0) || days_since_backup() == 0);
+    }
+
+    #[test]
+    fn restore_roundtrip() {
+        let base = std::env::temp_dir().join(format!("keyhub_restore_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("backups")).unwrap();
+        // 当前 vault (base/vault.json) 内容 A
+        std::fs::write(base.join("vault.json"), "{\"current\":true}").unwrap();
+        std::fs::write(base.join(".keyhub_salt"), "saltA").unwrap();
+        // 备份 backups/<ts>/ 内容 B
+        let bk = base.join("backups").join("20260101-000000");
+        std::fs::create_dir_all(&bk).unwrap();
+        std::fs::write(bk.join("vault.json"), "{\"backup\":true}").unwrap();
+        std::fs::write(bk.join(".keyhub_salt"), "saltB").unwrap();
+
+        // list 应找到 bk
+        let list = list_backup_sources_in(&base);
+        assert!(list.iter().any(|(_, p)| p == &bk), "list 应含备份 {}", bk.display());
+
+        // restore bk: 安全备份当前 → 替换
+        let out = restore_backup_in(&base, &bk).unwrap();
+        assert_eq!(std::fs::read_to_string(base.join("vault.json")).unwrap(), "{\"backup\":true}");
+        assert_eq!(std::fs::read_to_string(base.join(".keyhub_salt")).unwrap(), "saltB");
+        assert!(out.exists());
+
+        // 安全备份 pre_restore_* 应存在且含旧内容 A
+        let safety = std::fs::read_dir(base.join("backups")).unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| p.file_name().and_then(|s| s.to_str()).map(|s| s.starts_with("pre_restore_")).unwrap_or(false));
+        assert!(safety.is_some(), "应有安全备份 pre_restore_*");
+        let safety = safety.unwrap();
+        assert_eq!(std::fs::read_to_string(safety.join("vault.json")).unwrap(), "{\"current\":true}");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 
