@@ -19,6 +19,7 @@ mod scanner;
 mod settings;
 mod temptoken;
 mod vault;
+mod updater;
 
 use std::path::PathBuf;
 

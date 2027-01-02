@@ -162,6 +162,60 @@ pub struct AppState {
     provider_delete_confirm: Option<String>,
     /// 编辑厂商时记录旧 id (可改 id)
     provider_edit_id: Option<String>,
+    /// v0.7.5: 更新检查/升级状态（后台线程写入，UI 每帧读）
+    update: std::sync::Arc<UpdateShared>,
+    upgrade_msg: std::sync::Arc<std::sync::Mutex<String>>,
+    upgrade_running: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    update_checked: bool,
+}
+
+/// v0.7.5: 跨线程共享的更新状态
+struct UpdateShared {
+    info: std::sync::Mutex<Option<crate::updater::ReleaseInfo>>,
+    status: std::sync::Mutex<String>,
+}
+
+/// 后台检查更新（UI 线程不阻塞）
+fn spawn_update_check(update: std::sync::Arc<UpdateShared>) {
+    std::thread::spawn(move || {
+        *update.status.lock().unwrap() = "检查更新中…".into();
+        match crate::updater::fetch_release() {
+            Some(rel) => {
+                if crate::updater::is_newer(&rel.version, crate::updater::CURRENT_VERSION) {
+                    *update.info.lock().unwrap() = Some(rel);
+                    *update.status.lock().unwrap() = "发现新版本".into();
+                } else {
+                    *update.info.lock().unwrap() = None;
+                    *update.status.lock().unwrap() = format!("已是最新 v{}", crate::updater::CURRENT_VERSION);
+                }
+            }
+            None => *update.status.lock().unwrap() = "无法检查更新（网络/权限）".into(),
+        }
+    });
+}
+
+/// 点击升级：下载+校验+替换+重启（成功会 exit 进程，交给辅助重启）
+fn start_upgrade(
+    update: std::sync::Arc<UpdateShared>,
+    msg: std::sync::Arc<std::sync::Mutex<String>>,
+    running: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    let info = update.info.lock().ok().and_then(|g| g.clone());
+    let dest = std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.to_path_buf()));
+    running.store(true, std::sync::atomic::Ordering::SeqCst);
+    *msg.lock().unwrap() = "升级中…下载/校验/替换，完成后自动重启".into();
+    std::thread::spawn(move || {
+        let result = match (info, dest) {
+            (Some(rel), Some(d)) => crate::updater::perform_upgrade(&rel, &d),
+            _ => Err("没有可用的新版本或无法获取程序目录".to_string()),
+        };
+        if let Err(e) = result {
+            if let Ok(mut g) = msg.lock() {
+                *g = format!("升级失败: {e}");
+            }
+            running.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
 }
 
 impl AppState {
@@ -212,6 +266,13 @@ impl AppState {
             pw_error: String::new(),
             provider_delete_confirm: None,
             provider_edit_id: None,
+            update: std::sync::Arc::new(UpdateShared {
+                info: std::sync::Mutex::new(None),
+                status: std::sync::Mutex::new(String::new()),
+            }),
+            upgrade_msg: std::sync::Arc::new(std::sync::Mutex::new(String::new())),
+            upgrade_running: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            update_checked: false,
         }
     }
 
@@ -465,6 +526,12 @@ impl eframe::App for AppState {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         apply_theme(ctx);
 
+        // v0.7.5: 启动时一次性后台检查更新（UI 不阻塞）
+        if !self.update_checked {
+            self.update_checked = true;
+            spawn_update_check(self.update.clone());
+        }
+
         if self.show_unlock {
             self.render_unlock(ctx);
         } else {
@@ -582,7 +649,7 @@ impl AppState {
         // 顶部工具栏 (TopBottomPanel 才能锚定到窗口顶边)
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.heading("KeyHub v0.7.3");
+                ui.heading(format!("KeyHub v{}", crate::updater::CURRENT_VERSION));
                 ui.separator();
                 // 高频主操作 (Fluent: 常操作第一眼可见)
                 if primary_button(ui, "➕ 添加密钥") {
@@ -655,6 +722,34 @@ impl AppState {
                     }
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // v0.7.5: 升级进度/消息
+                    let msg = self.upgrade_msg.lock().map(|g| g.clone()).unwrap_or_else(|_| String::new());
+                    if !msg.is_empty() {
+                        ui.label(egui::RichText::new(&msg).color(egui::Color32::YELLOW));
+                    }
+                    // 有新版 → 升级按钮；总是 → 点星（打开 GitHub 仓库）
+                    let newer = self.update.info.lock().ok().and_then(|g| g.clone());
+                    let show_upgrade = newer
+                        .as_ref()
+                        .map(|r| crate::updater::is_newer(&r.version, crate::updater::CURRENT_VERSION))
+                        .unwrap_or(false);
+                    if show_upgrade {
+                        if let Some(r) = &newer {
+                            if ui.button(format!("⬆ 升级 v{}", r.version)).clicked() {
+                                let (u, m, run) = (
+                                    self.update.clone(),
+                                    self.upgrade_msg.clone(),
+                                    self.upgrade_running.clone(),
+                                );
+                                start_upgrade(u, m, run);
+                            }
+                        }
+                    }
+                    if ui.button("⭐ Star").clicked() {
+                        let _ = std::process::Command::new("cmd")
+                            .args(["/C", "start", "", "https://github.com/4208178/keyhub-oss"])
+                            .spawn();
+                    }
                     if ui.button("🔒 锁定").clicked() {
                         self.lock();
                     }
@@ -2086,10 +2181,19 @@ impl AppState {
                     .fill(PANEL_BG).stroke(egui::Stroke::new(1.0, MODAL_BORDER))
                     .show(ui, |ui| {
                         ui.set_width(480.0);
-                        ui.set_height(360.0);
-                        ui.heading("🔐 KeyHub v0.7.3");
+                        ui.set_height(480.0);
+                        ui.heading(format!("🔐 KeyHub v{}", crate::updater::CURRENT_VERSION));
                         ui.label("API Key 管理器 — 本地加密 vault + agent 密钥中枢");
-                        ui.add_space(10.0);
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label("作者: 4208178（GitHub）");
+                            if ui.button("⭐ Star 仓库").clicked() {
+                                let _ = std::process::Command::new("cmd")
+                                    .args(["/C", "start", "", "https://github.com/4208178/keyhub-oss"])
+                                    .spawn();
+                            }
+                        });
+                        ui.add_space(6.0);
                         ui.label("你的 key 只以密文存于 vault.json; 程序与 agent 使用时才取出。");
                         ui.add_space(6.0);
                         ui.horizontal_wrapped(|ui| {
@@ -2100,6 +2204,33 @@ impl AppState {
                         });
                         ui.horizontal_wrapped(|ui| {
                             ui.label("• 复制到剪贴板的 key 30 秒自动清除");
+                        });
+                        ui.add_space(8.0);
+                        // v0.7.5: 更新状态 + 检查/升级
+                        let status = self.update.status.lock().map(|g| g.clone()).unwrap_or_else(|_| String::new());
+                        let status_disp = if status.is_empty() { "检查中…".to_string() } else { status };
+                        ui.label(format!("ℹ 更新: {}", status_disp));
+                        let newer = self.update.info.lock().ok().and_then(|g| g.clone());
+                        let show_upgrade = newer
+                            .as_ref()
+                            .map(|r| crate::updater::is_newer(&r.version, crate::updater::CURRENT_VERSION))
+                            .unwrap_or(false);
+                        ui.horizontal(|ui| {
+                            if ui.button("🔄 检查更新").clicked() {
+                                spawn_update_check(self.update.clone());
+                            }
+                            if show_upgrade {
+                                if let Some(r) = &newer {
+                                    if ui.button(format!("⬆ 升级 v{}", r.version)).clicked() {
+                                        let (u, m, run) = (
+                                            self.update.clone(),
+                                            self.upgrade_msg.clone(),
+                                            self.upgrade_running.clone(),
+                                        );
+                                        start_upgrade(u, m, run);
+                                    }
+                                }
+                            }
                         });
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {

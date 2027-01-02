@@ -2020,7 +2020,7 @@ dependencies = [
 
 [[package]]
 name = "keyhub"
-version = "0.7.3"
+version = "0.7.5"
 dependencies = [
  "aes-gcm",
  "anyhow",
